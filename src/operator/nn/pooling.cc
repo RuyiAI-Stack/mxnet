@@ -24,6 +24,7 @@
 */
 #include "../elemwise_op_common.h"
 #include "./pooling-inl.h"
+#include "./rvv_inference_op.h"
 #if MXNET_USE_NNPACK == 1
 #include "../nnpack/nnpack_pooling-inl.h"
 #endif  // MXNET_USE_NNPACK
@@ -33,6 +34,61 @@
 #endif  // MXNET_USE_MKLDNN
 namespace mxnet {
 namespace op {
+
+#if defined(__riscv_vector)
+static bool TryRvvMaxPooling(const PoolingParam& p,
+                             const std::vector<TBlob>& inputs,
+                             const std::vector<OpReqType>& req,
+                             const std::vector<TBlob>& outputs) {
+  if (inputs.size() != 1 || outputs.size() != 1 || req.size() != 1 ||
+      req[0] != kWriteTo || inputs[0].type_flag_ != mshadow::kFloat32 ||
+      outputs[0].type_flag_ != mshadow::kFloat32 ||
+      !inputs[0].CheckContiguous() || !outputs[0].CheckContiguous() ||
+      inputs[0].shape_.ndim() != 4 || outputs[0].shape_.ndim() != 4 ||
+      p.GetLayout(4) != mshadow::kNCHW || p.global_pool ||
+      p.pool_type != pool_enum::kMaxPooling || p.pooling_convention != pool_enum::kValid ||
+      p.kernel.ndim() != 2 || p.kernel[0] != 2 || p.kernel[1] != 2 ||
+      p.stride.ndim() != 2 || p.stride[0] != 2 || p.stride[1] != 2 ||
+      p.pad.ndim() != 2 || p.pad[0] != 0 || p.pad[1] != 0) {
+    return false;
+  }
+  const auto& in_shape = inputs[0].shape_;
+  const auto& out_shape = outputs[0].shape_;
+  const size_t height = in_shape[2], width = in_shape[3];
+  if (height < 2 || width < 2 || height % 2 || width % 2 ||
+      out_shape[0] != in_shape[0] || out_shape[1] != in_shape[1] ||
+      out_shape[2] != height / 2 || out_shape[3] != width / 2) {
+    return false;
+  }
+  const size_t planes = static_cast<size_t>(in_shape[0]) * in_shape[1];
+  const size_t out_height = height / 2, out_width = width / 2;
+  const float* input = inputs[0].dptr<float>();
+  float* output = outputs[0].dptr<float>();
+  const float initial = mshadow::red::limits::MinValue<float>();
+  const int threads = engine::OpenMP::Get()->GetRecommendedOMPThreadCount();
+  // Independent planes can run in parallel; small workloads avoid OMP overhead.
+  #pragma omp parallel for num_threads(threads) if(threads > 1 && outputs[0].Size() >= 32768)
+  for (size_t plane = 0; plane < planes; ++plane) {
+    for (size_t row = 0; row < out_height; ++row) {
+      const float* top = input + plane * height * width + 2 * row * width;
+      rvv::MaxPool2x2RowF32(top, top + width,
+                            output + plane * out_height * out_width + row * out_width,
+                            out_width, initial);
+    }
+  }
+  return true;
+}
+
+static void PoolingComputeCPU(const nnvm::NodeAttrs& attrs, const OpContext& ctx,
+                              const std::vector<TBlob>& inputs,
+                              const std::vector<OpReqType>& req,
+                              const std::vector<TBlob>& outputs) {
+  const auto& param = nnvm::get<PoolingParam>(attrs.parsed);
+  if (!TryRvvMaxPooling(param, inputs, req, outputs)) {
+    PoolingCompute<cpu>(attrs, ctx, inputs, req, outputs);
+  }
+}
+#endif
 
 void PoolingParamParser(nnvm::NodeAttrs *attrs) {
   using namespace mshadow;
@@ -441,7 +497,11 @@ For each window ``X``, the mathematical expression for Lp pooling is:
 #endif
 .set_attr<nnvm::FInferType>("FInferType", PoolingType)
 .set_attr<mxnet::FInferShape>("FInferShape", PoolingShape)
+#if defined(__riscv_vector)
+.set_attr<FCompute>("FCompute<cpu>", PoolingComputeCPU)
+#else
 .set_attr<FCompute>("FCompute<cpu>", PoolingCompute<cpu>)
+#endif
 #if MXNET_USE_MKLDNN == 1
 .set_attr<bool>("TIsMKLDNN", true)
 .set_attr<FComputeEx>("FComputeEx<cpu>", PoolingComputeExCPU)

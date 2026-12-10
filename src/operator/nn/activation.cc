@@ -24,6 +24,7 @@
  * \author Bing Xu, Da Zheng
 */
 #include "./activation-inl.h"
+#include "./rvv_inference_op.h"
 #include "../mshadow_op.h"
 #include "../tensor/elemwise_unary_op.h"
 #if MXNET_USE_MKLDNN == 1
@@ -149,6 +150,18 @@ inline static bool BackwardActStorageType(const nnvm::NodeAttrs& attrs,
 #endif  // MXNET_USE_MKLDNN == 1
 
 
+#if defined(__riscv_vector)
+static void ActivationComputeCPU(const nnvm::NodeAttrs& attrs, const OpContext& ctx,
+                                 const std::vector<TBlob>& inputs,
+                                 const std::vector<OpReqType>& req,
+                                 const std::vector<TBlob>& outputs) {
+  const auto& param = nnvm::get<ActivationParam>(attrs.parsed);
+  if (param.act_type != activation::kReLU || !rvv::TryRelu(inputs, req, outputs)) {
+    ActivationCompute<cpu>(attrs, ctx, inputs, req, outputs);
+  }
+}
+#endif
+
 MXNET_OPERATOR_REGISTER_UNARY(Activation)
 .add_alias("_npx_activation")
 .describe(R"code(Applies an activation function element-wise to the input.
@@ -170,7 +183,11 @@ The following activation functions are supported:
     [](const NodeAttrs& attrs) {
     return std::vector<std::string>{"output"};
 })
+#if defined(__riscv_vector)
+.set_attr<FCompute>("FCompute<cpu>", ActivationComputeCPU)
+#else
 .set_attr<FCompute>("FCompute<cpu>", ActivationCompute<cpu>)
+#endif
 #if MXNET_USE_MKLDNN == 1
 .set_attr<bool>("TIsMKLDNN", true)
 .set_attr<FComputeEx>("FComputeEx<cpu>", ActivationComputeExCPU)

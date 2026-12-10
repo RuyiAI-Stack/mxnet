@@ -25,6 +25,7 @@
 #include "elemwise_unary_op.h"
 #include "./elemwise_binary_op-inl.h"
 #include "../nn/mkldnn/mkldnn_ops-inl.h"
+#include "../nn/rvv_inference_op.h"
 
 namespace mxnet {
 namespace op {
@@ -70,7 +71,19 @@ static bool IdentityAttrLikeRhsStorageType(const nnvm::NodeAttrs& attrs,
 }
 
 // relu
+#if defined(__riscv_vector)
+static void ReluComputeCPU(const nnvm::NodeAttrs& attrs, const OpContext& ctx,
+                           const std::vector<TBlob>& inputs, const std::vector<OpReqType>& req,
+                           const std::vector<TBlob>& outputs) {
+  if (!rvv::TryRelu(inputs, req, outputs)) {
+    UnaryOp::Compute<cpu, mshadow_op::relu>(attrs, ctx, inputs, req, outputs);
+  }
+}
+#endif
 MXNET_OPERATOR_REGISTER_UNARY_WITH_RSP_CSR(relu, cpu, mshadow_op::relu)
+#if defined(__riscv_vector)
+.set_attr<FCompute>("FCompute<cpu>", ReluComputeCPU, 20)
+#endif
 .describe(R"code(Computes rectified linear activation.
 
 .. math::
